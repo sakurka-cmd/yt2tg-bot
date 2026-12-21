@@ -9,7 +9,10 @@ import shutil
 import time
 from pathlib import Path
 
-from bot.config import QUALITIES, DEFAULT_QUALITY, MAX_FILE_SIZE, TMP_DIR, YTDLP_COOKIES, DOWNLOAD_TIMEOUT
+from bot.config import (
+    QUALITIES, DEFAULT_QUALITY, MAX_FILE_SIZE, TMP_DIR, YTDLP_COOKIES,
+    DOWNLOAD_TIMEOUT, LONG_VIDEO_COOKIES_THRESHOLD_SEC, HTTP_CHUNK_SIZE,
+)
 from bot import dl_queue
 
 logger = logging.getLogger(__name__)
@@ -52,19 +55,25 @@ logger.info("Using yt-dlp binary: %s", YTDLP_BIN)
 # Run yt-dlp with lowest CPU priority so asyncio event loop gets CPU
 _YTDLP_NICE = ["nice", "-n", "19"]
 
-# Shared yt-dlp flags for authenticated requests. Applied to EVERY yt-dlp
-# invocation (info, channel info, download, subtitles) so that one-off /dl
-# requests behave exactly like scheduler downloads.
-_YTDLP_COMMON_ARGS: list[str] = ["--impersonate", "chrome"]
-if YTDLP_COOKIES:
-    # Netscape-format cookies.txt from a logged-in YouTube account is optional —
-    # needed only for age-restricted videos ("Sign in to confirm your age")
-    # and as an extra anti-bot aid. Default operation works without cookies.
+# Base yt-dlp flags applied to EVERY invocation (info, channel info, download,
+# subtitles). Cookies are optional and added selectively: default operation
+# works without cookies; long videos use cookies as a fallback when available.
+_YTDLP_BASE_ARGS: list[str] = ["--impersonate", "chrome"]
+_cookies_warned = False
+
+
+def get_cookie_args() -> list[str]:
+    """Return --cookies args if the configured cookie file exists and is non-empty."""
+    global _cookies_warned
+    if not YTDLP_COOKIES:
+        return []
     if os.path.isfile(YTDLP_COOKIES) and os.path.getsize(YTDLP_COOKIES) > 0:
-        _YTDLP_COMMON_ARGS += ["--cookies", YTDLP_COOKIES]
-    else:
+        return ["--cookies", YTDLP_COOKIES]
+    if not _cookies_warned:
         logger.warning("YTDLP_COOKIES=%s missing or empty — running without cookies",
                        YTDLP_COOKIES)
+        _cookies_warned = True
+    return []
 
 # Thread-safe status for /status command
 class DownloadStatus:
@@ -230,9 +239,9 @@ def classify_ytdlp_error(err_clean: str, yt_id: str) -> str | None:
     return None
 
 
-async def get_video_info(url: str) -> dict | None:
+async def get_video_info(url: str, use_cookies: bool = False) -> dict | None:
     cmd = [YTDLP_BIN, "--dump-json", "--no-download", "--no-playlist", "--no-warnings",
-           *_YTDLP_COMMON_ARGS, url]
+           *_YTDLP_BASE_ARGS, *(get_cookie_args() if use_cookies else []), url]
     try:
         proc = await asyncio.create_subprocess_exec(
             *_YTDLP_NICE, *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -318,7 +327,7 @@ async def get_channel_info(url: str) -> dict | None:
         YTDLP_BIN, "--dump-json", "--no-download",
         "--playlist-items", "1",  # only fetch first video to save time
         "--no-warnings",
-        *_YTDLP_COMMON_ARGS,
+        *_YTDLP_BASE_ARGS,
         url,
     ]
     try:
@@ -437,7 +446,12 @@ async def _download_video_locked(url: str, quality: str, yt_id: str) -> str | No
     # HLS DVR manifest and never reaches EOF, blocking the serialized queue for
     # hours (a live premiere on 2026-09-12 hung the queue ~24h). Skip and let
     # the scheduler retry later — a premiere becomes a normal VOD afterwards.
+    cookie_args = get_cookie_args()
     _info = await get_video_info(url)
+    info_needed_cookies = False
+    if not _info and cookie_args:
+        _info = await get_video_info(url, use_cookies=True)
+        info_needed_cookies = bool(_info)
     if _info:
         _ls = (_info.get("live_status") or "").lower()
         if _info.get("is_live") or _ls in ("is_live", "is_upcoming", "post_live"):
@@ -445,6 +459,12 @@ async def _download_video_locked(url: str, quality: str, yt_id: str) -> str | No
             current_status.update({"task": "", "progress": "",
                                    "error": f"live skipped ({_ls or 'is_live'})"})
             return None
+    _duration = float((_info or {}).get("duration") or 0)
+    use_cookies = bool(cookie_args) and (
+        _duration <= 0 or _duration >= LONG_VIDEO_COOKIES_THRESHOLD_SEC or info_needed_cookies)
+    logger.info("Cookies for %s: %s (duration=%ss, threshold=%ss)",
+                yt_id, "on" if use_cookies else "off", int(_duration),
+                LONG_VIDEO_COOKIES_THRESHOLD_SEC)
 
     os.makedirs(TMP_DIR, exist_ok=True)
 
@@ -529,21 +549,24 @@ async def _download_video_locked(url: str, quality: str, yt_id: str) -> str | No
         # Impersonate Chrome at the TLS layer (curl_cffi backend). YouTube
         # returns HTTP 429 to plain requests on some videos — impersonation
         # makes the requests look like a real browser and largely avoids
-        # the 429 path. (Also carries --cookies when YTDLP_COOKIES is set,
-        # e.g. for age-restricted videos.)
-        *_YTDLP_COMMON_ARGS,
+        # the 429 path. Cookies are only added for long videos / fallback.
+        *_YTDLP_BASE_ARGS,
+        *(cookie_args if use_cookies else []),
         # Be tolerant of transient network errors — YouTube throttles
         # aggressively and a single failed fragment shouldn't kill the whole
         # download.
         "--retries", "10",
         "--fragment-retries", "10",
-        url,
     ]
+    if HTTP_CHUNK_SIZE and HTTP_CHUNK_SIZE not in ("0", "off"):
+        cmd.extend(["--http-chunk-size", HTTP_CHUNK_SIZE])
     if MAX_FILE_SIZE and MAX_FILE_SIZE != "0":
         cmd.extend(["--max-filesize", MAX_FILE_SIZE])
+    cmd.append(url)
 
     current_status.update({"task": "download", "url": url, "title": yt_id, "progress": "0%", "error": ""})
-    logger.info("Downloading: %s (quality: %s)", url, quality)
+    logger.info("Downloading: %s (quality: %s, cookies=%s, chunk=%s)",
+                url, quality, "on" if use_cookies else "off", HTTP_CHUNK_SIZE or "off")
 
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -575,6 +598,12 @@ async def _download_video_locked(url: str, quality: str, yt_id: str) -> str | No
             if not line:
                 break
             text = line.decode(errors="replace").strip()
+            for marker in ("Destination:", "Resuming", "Unable to resume",
+                           "[Merger]", "Deleting original",
+                           "has already been downloaded", "ERROR:"):
+                if marker in text:
+                    logger.info("yt-dlp: %s", text[:300])
+                    break
             # Parse progress: [download]  45.2% of ~150.00MiB
             if "[download]" in text and "%" in text:
                 pct = text.split("%")[0].split()[-1] if "%" in text else ""
@@ -586,6 +615,12 @@ async def _download_video_locked(url: str, quality: str, yt_id: str) -> str | No
         if proc.returncode != 0:
             err = (await proc.stderr.read()).decode(errors="replace")
             err_clean = clean_ytdlp_error(err)
+            leftovers = []
+            for p in sorted(Path(TMP_DIR).glob(f"{yt_id}*")):
+                if p.is_file():
+                    leftovers.append(f"{p.name}={p.stat().st_size}")
+            logger.info("TMP after yt-dlp exit for %s (rc=%s): %s",
+                        yt_id, proc.returncode, ", ".join(leftovers) or "none")
 
         # Final output is only <yt_id>.<ext> (single format) or the merged
         # file. Never treat yt-dlp stream fragments (<id>.fNNN.*) or partial
@@ -735,7 +770,7 @@ async def download_subtitles(url: str, yt_id: str) -> list[dict]:
         "--sub-format", "vtt", "--convert-subs", "vtt",
         "--skip-download",          # only subtitles, no video
         "--no-playlist", "--no-warnings", "--no-cache-dir",
-        *_YTDLP_COMMON_ARGS,         # same impersonation/cookies as the video command
+        *_YTDLP_BASE_ARGS,           # same impersonation as the video command
         "--retries", "5",
         "-o", output_template,
         url,

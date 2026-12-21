@@ -40,6 +40,11 @@ RSS_TIMEOUT: int = int(os.environ.get("RSS_TIMEOUT", "15"))               # 15 s
 # player client yt-dlp uses. Empty = no cookies (age-restricted videos
 # fail with the AGE_RESTRICTED sentinel and a clear message).
 YTDLP_COOKIES: str = os.environ.get("YTDLP_COOKIES", "")
+# Long videos (seconds) use cookies as a fallback if YTDLP_COOKIES is available.
+# Shorter videos and default operation work without cookies.
+LONG_VIDEO_COOKIES_THRESHOLD_SEC: int = int(os.environ.get("LONG_VIDEO_COOKIES_THRESHOLD_SEC", "7200"))
+# Download in HTTP ranges/chunks so a stalled connection resumes from the last chunk.
+HTTP_CHUNK_SIZE: str = os.environ.get("HTTP_CHUNK_SIZE", "10M")
 
 DEFAULT_QUALITY = "720"
 
