@@ -155,6 +155,75 @@ def has_video_stream(path: str) -> bool:
         return False
 
 
+def cleanup_partial_files(yt_id: str) -> None:
+    """Remove yt-dlp leftovers for yt_id (.part, .temp.*, .fNNN streams)."""
+    try:
+        for f in Path(TMP_DIR).glob(f"{yt_id}*"):
+            if not f.is_file():
+                continue
+            name = f.name
+            if (name.endswith(".part") or ".temp." in name or
+                    re.search(r"\.f[0-9A-Za-z_-]+\.[A-Za-z0-9]+$", name)):
+                try:
+                    f.unlink()
+                    logger.info("Cleanup: removed %s", name)
+                except OSError:
+                    pass
+    except Exception as e:
+        logger.warning("Cleanup of partial files for %s failed: %s", yt_id, e)
+
+
+def clean_ytdlp_error(err: str) -> str:
+    """Strip noisy deprecation lines so the real yt-dlp error is visible."""
+    err_clean = err
+    for strip_prefix in (
+        "Deprecated Feature: Support for Python version 3.10 has been deprecated. "
+        "Please update to Python 3.11 or above\n",
+        "Deprecated Feature: Support for Python version 3.10 has been deprecated.\n",
+    ):
+        if err_clean.startswith(strip_prefix):
+            err_clean = err_clean[len(strip_prefix):]
+            break
+    err_lines = [l for l in err_clean.splitlines() if not l.startswith("Deprecated Feature")]
+    return "\n".join(err_lines).strip()
+
+
+def classify_ytdlp_error(err_clean: str, yt_id: str) -> str | None:
+    """Log yt-dlp error and map it to a sentinel for the scheduler."""
+    logger.error("yt-dlp download failed: %s", err_clean[:500])
+    current_status["error"] = err_clean[:200]
+    current_status["task"] = ""
+    current_status["progress"] = ""
+    err_lower = err_clean.lower()
+    if "File is larger than max-filesize" in err_clean:
+        return "TOO_LARGE"
+    if "no space left on device" in err_lower or "errno 28" in err_lower:
+        logger.error("Disk full during download of %s — not marking as processed, will retry next cycle", yt_id)
+        return "NO_SPACE"
+    if "confirm your age" in err_lower or "inappropriate for some users" in err_lower:
+        logger.warning("Age-restricted video %s — needs cookies (YTDLP_COOKIES)", yt_id)
+        return "AGE_RESTRICTED"
+    if "sign in to confirm" in err_lower or "not a bot" in err_lower:
+        logger.warning("YouTube anti-bot challenge for %s — will retry next cycle", yt_id)
+        return "AUTH_REQUIRED"
+    permanent_patterns = [
+        "this live event will begin",
+        "live event has not started",
+        "premieres in",
+        "video unavailable",
+        "private video",
+        "members-only",
+        "this video is private",
+        "this video is not available",
+        "login required to confirm your age",
+    ]
+    for pat in permanent_patterns:
+        if pat in err_lower:
+            logger.warning("Permanent failure for %s (pattern: %r) — won't retry", yt_id, pat)
+            return "PERMANENT_FAIL"
+    return None
+
+
 async def get_video_info(url: str) -> dict | None:
     cmd = [YTDLP_BIN, "--dump-json", "--no-download", "--no-playlist", "--no-warnings",
            *_YTDLP_COMMON_ARGS, url]
@@ -476,6 +545,7 @@ async def _download_video_locked(url: str, quality: str, yt_id: str) -> str | No
                     await asyncio.wait_for(proc.wait(), timeout=30)
                 except asyncio.TimeoutError:
                     pass
+                cleanup_partial_files(yt_id)
                 current_status["error"] = f"download timeout ({DOWNLOAD_TIMEOUT}s)"
                 current_status["task"] = ""
                 current_status["progress"] = ""
@@ -494,115 +564,54 @@ async def _download_video_locked(url: str, quality: str, yt_id: str) -> str | No
 
         await asyncio.wait_for(proc.wait(), timeout=600)
 
-        # Check if the video file made it to disk despite a non-zero exit.
-        # yt-dlp exits with code 1 when subtitle download fails (e.g. YouTube
-        # returns HTTP 429 for some subtitle languages) even though the video
-        # itself downloaded successfully. We treat the download as successful
-        # if the video file exists and is non-trivial in size.
+        err_clean = ""
+        if proc.returncode != 0:
+            err = (await proc.stderr.read()).decode(errors="replace")
+            err_clean = clean_ytdlp_error(err)
+
+        # Final output is only <yt_id>.<ext> (single format) or the merged
+        # file. Never treat yt-dlp stream fragments (<id>.fNNN.*) or partial
+        # files as a completed video — the audio stream may finish even when
+        # the video stream failed with HTTP 403.
         video_path: str | None = None
         for ext in ("mp4", "mkv", "webm", "flv"):
             path = os.path.join(TMP_DIR, f"{yt_id}.{ext}")
             if os.path.exists(path) and os.path.getsize(path) > 1024:
                 video_path = path
                 break
-        if not video_path:
-            # Fallback: find any recent file in TMP_DIR matching this yt_id
-            files = sorted(Path(TMP_DIR).glob(f"{yt_id}*"))
-            for f in files:
-                if f.stat().st_size > 1024 and f.suffix.lower() in (".mp4", ".mkv", ".webm", ".flv"):
-                    video_path = str(f)
-                    break
 
-        if video_path and not has_video_stream(video_path):
+        if video_path and has_video_stream(video_path):
+            if proc.returncode != 0:
+                # Video downloaded successfully, but something non-fatal failed.
+                logger.warning("yt-dlp returned non-zero but video file exists, treating as success: %s",
+                               err_clean[:300])
+            return video_path
+
+        if video_path:
             logger.error("Downloaded file has no video stream (audio-only): %s", video_path)
             try:
                 os.unlink(video_path)
             except OSError:
                 pass
+
+        cleanup_partial_files(yt_id)
+
+        if err_clean:
+            if video_path:
+                logger.error("yt-dlp error for %s (video stream failed, only audio left): %s",
+                             yt_id, err_clean[:500])
+            return classify_ytdlp_error(err_clean, yt_id)
+
+        if video_path:
             current_status["error"] = "downloaded audio-only file (no video stream)"
             current_status["task"] = ""
             current_status["progress"] = ""
             return None
 
-        if proc.returncode != 0:
-            err = (await proc.stderr.read()).decode(errors="replace")
-            if video_path:
-                # Video downloaded successfully, but something non-fatal failed
-                # (rare now that subtitles are out of the main command — but
-                # yt-dlp can still exit non-zero on a marginal audio fragment
-                # merge etc.). Log the warning and return the video path.
-                logger.warning("yt-dlp returned non-zero but video file exists, treating as success: %s", err[:300])
-                return video_path
-            # Strip the Python 3.10 deprecation warning from the error — it
-            # always appears first in yt-dlp's stderr and pushes the actual
-            # error out of the [:200] window, making admin reports show
-            # "Deprecated Feature..." instead of the real problem.
-            err_clean = err
-            for strip_prefix in (
-                "Deprecated Feature: Support for Python version 3.10 has been deprecated. "
-                "Please update to Python 3.11 or above\n",
-                "Deprecated Feature: Support for Python version 3.10 has been deprecated.\n",
-            ):
-                if err_clean.startswith(strip_prefix):
-                    err_clean = err_clean[len(strip_prefix):]
-                    break
-            # Also strip any remaining "Deprecated Feature" line(s)
-            err_lines = [l for l in err_clean.splitlines() if not l.startswith("Deprecated Feature")]
-            err_clean = "\n".join(err_lines).strip()
-
-            logger.error("yt-dlp download failed: %s", err_clean[:500])
-            current_status["error"] = err_clean[:200]
-            # Clear the stale "active task" so /status doesn't lie to the user.
-            current_status["task"] = ""
-            current_status["progress"] = ""
-            if "File is larger than max-filesize" in err_clean:
-                return "TOO_LARGE"
-            # Detect "No space left on device" — transient disk pressure.
-            if "no space left on device" in err_clean.lower() or "errno 28" in err_clean.lower():
-                logger.error("Disk full during download of %s — not marking as processed, will retry next cycle", yt_id)
-                return "NO_SPACE"
-            # Detect age-restricted videos — "Sign in to confirm your age".
-            # YouTube requires an authenticated session (cookies) for these,
-            # and no player client bypasses the age gate. Permanent without
-            # cookies, so a dedicated sentinel lets callers report it clearly
-            # instead of endlessly retrying like the anti-bot challenge.
-            err_lower = err_clean.lower()
-            if "confirm your age" in err_lower or "inappropriate for some users" in err_lower:
-                logger.warning("Age-restricted video %s — needs cookies (YTDLP_COOKIES)", yt_id)
-                return "AGE_RESTRICTED"
-            # Detect YouTube anti-bot challenge — "Sign in to confirm you're
-            # not a bot". This is NOT permanent (YouTube turns it on/off
-            # periodically) and NOT a simple transient error. Return a
-            # dedicated sentinel so the scheduler can report it clearly and
-            # retry on the next cycle without marking as processed.
-            if "sign in to confirm" in err_lower or "not a bot" in err_lower:
-                logger.warning("YouTube anti-bot challenge for %s — will retry next cycle", yt_id)
-                return "AUTH_REQUIRED"
-            # Detect permanent failures — the video will NEVER be downloadable
-            PERMANENT_PATTERNS = [
-                "this live event will begin",      # upcoming live / premiere
-                "live event has not started",
-                "premieres in",                     # scheduled premiere
-                "video unavailable",                # deleted / private
-                "private video",
-                "members-only",
-                "this video is private",
-                "this video is not available",
-                "login required to confirm your age",
-            ]
-            for pat in PERMANENT_PATTERNS:
-                if pat in err_lower:
-                    logger.warning("Permanent failure for %s (pattern: %r) — won't retry",
-                                   yt_id, pat)
-                    return "PERMANENT_FAIL"
-            return None
-
-        if not video_path:
-            logger.error("Downloaded file not found for %s (returncode=0)", yt_id)
-            current_status["task"] = ""
-            current_status["progress"] = ""
-            return None
-        return video_path
+        logger.error("Downloaded file not found for %s (returncode=0)", yt_id)
+        current_status["task"] = ""
+        current_status["progress"] = ""
+        return None
     except asyncio.TimeoutError:
         logger.error("yt-dlp download timeout for %s", url)
         current_status["error"] = "Timeout"
