@@ -6,12 +6,14 @@ import logging
 import os
 import re
 import shutil
+import time
 from pathlib import Path
 
 from bot.config import QUALITIES, DEFAULT_QUALITY, MAX_FILE_SIZE, TMP_DIR, YTDLP_COOKIES, DOWNLOAD_TIMEOUT
 from bot import dl_queue
 
 logger = logging.getLogger(__name__)
+PARTIAL_MAX_AGE_HOURS = float(os.environ.get("PARTIAL_MAX_AGE_HOURS", "24"))
 
 YOUTUBE_URL_RE = re.compile(
     r"(?:https?://)?(?:www\.)?"
@@ -459,30 +461,41 @@ async def _download_video_locked(url: str, quality: str, yt_id: str) -> str | No
     # eventually make the problem permanent.
     #
     # Cleanup strategy:
-    # 1. Before each download, remove ALL stale *.part / *.temp.* / *.f*.mp4
-    #    files. Only one download runs at a time — download_video() is
-    #    serialized by the global queue (bot.dl_queue, DL_LOCK) — so ANY
-    #    .part file is stale. (Previously only files older than 1 hour were
-    #    touched, but a .part file can grow to 4+ GB in under an hour on
-    #    long videos, filling the disk before cleanup kicks in.)
+    # 1. Before each download, remove stale *.part / *.temp.* / *.fNNN.* files
+    #    belonging to OTHER videos; keep fresh partials for the current yt_id
+    #    so yt-dlp can resume them with --continue (long videos may take an
+    #    hour+ and a network reset / restart must not throw away progress).
     # 2. Check free space on TMP_DIR's filesystem. If less than 4 GB free,
     #    refuse to start the download and return a clear error rather than
     #    letting yt-dlp fail mid-way with a cryptic errno 28.
     try:
+        now = time.time()
         for f in Path(TMP_DIR).iterdir():
             if not f.is_file():
                 continue
             name = f.name
-            # Stale partial/merge files from yt-dlp — clean ALL of them
-            # (bot is single-threaded, no concurrent downloads)
-            if (name.endswith(".part") or ".temp." in name or
-                (".f" in name and (name.endswith(".mp4") or name.endswith(".m4a") or
-                                    name.endswith(".webm")))):
+            is_partial = (
+                name.endswith(".part") or ".temp." in name or
+                bool(re.search(r"\.f[0-9A-Za-z_-]+\.[A-Za-z0-9]+$", name))
+            )
+            if not is_partial:
+                continue
+            if name.startswith(f"{yt_id}."):
                 try:
-                    f.unlink()
-                    logger.info("Pre-flight cleanup: removed %s", name)
+                    age_h = (now - f.stat().st_mtime) / 3600
+                    size_mb = f.stat().st_size / (1024 * 1024)
                 except OSError:
-                    pass
+                    continue
+                if age_h <= PARTIAL_MAX_AGE_HOURS:
+                    logger.info("Pre-flight: keeping partial for resume: %s (%.1f MB)",
+                                name, size_mb)
+                    continue
+                logger.info("Pre-flight: removing stale partial %s (%.1f h old)", name, age_h)
+            try:
+                f.unlink()
+                logger.info("Pre-flight cleanup: removed %s", name)
+            except OSError:
+                pass
         # Free space check
         stat = os.statvfs(TMP_DIR)
         free_bytes = stat.f_bavail * stat.f_frsize
@@ -506,6 +519,7 @@ async def _download_video_locked(url: str, quality: str, yt_id: str) -> str | No
     cmd = [
         YTDLP_BIN, "-f", fmt, "--merge-output-format", "mp4",
         "-o", output_template, "--no-playlist", "--no-cache-dir",
+        "--continue",
         "--newline", "--progress",
         # Suppress non-fatal warnings (Python 3.10 deprecation notice, etc.)
         # so they don't leak into current_status["error"] on successful downloads.
@@ -549,7 +563,7 @@ async def _download_video_locked(url: str, quality: str, yt_id: str) -> str | No
                     await asyncio.wait_for(proc.wait(), timeout=30)
                 except asyncio.TimeoutError:
                     pass
-                cleanup_partial_files(yt_id)
+                logger.info("Keeping partial files for %s to resume after timeout", yt_id)
                 current_status["error"] = f"download timeout ({DOWNLOAD_TIMEOUT}s)"
                 current_status["task"] = ""
                 current_status["progress"] = ""
@@ -589,6 +603,7 @@ async def _download_video_locked(url: str, quality: str, yt_id: str) -> str | No
                 # Video downloaded successfully, but something non-fatal failed.
                 logger.warning("yt-dlp returned non-zero but video file exists, treating as success: %s",
                                err_clean[:300])
+            cleanup_partial_files(yt_id)
             return video_path
 
         if video_path:
@@ -598,19 +613,27 @@ async def _download_video_locked(url: str, quality: str, yt_id: str) -> str | No
             except OSError:
                 pass
 
-        cleanup_partial_files(yt_id)
-
         if err_clean:
             if video_path:
                 logger.error("yt-dlp error for %s (video stream failed, only audio left): %s",
                              yt_id, err_clean[:500])
-            return classify_ytdlp_error(err_clean, yt_id)
+            outcome = classify_ytdlp_error(err_clean, yt_id)
+            # Keep partials for resumable/transient failures; drop them only
+            # for permanent outcomes where retrying the same file is useless.
+            if outcome in ("TOO_LARGE", "PERMANENT_FAIL", "AGE_RESTRICTED", "NO_SPACE"):
+                cleanup_partial_files(yt_id)
+            else:
+                logger.info("Keeping partial files for %s to resume on next attempt", yt_id)
+            return outcome
 
         if video_path:
+            cleanup_partial_files(yt_id)
             current_status["error"] = "downloaded audio-only file (no video stream)"
             current_status["task"] = ""
             current_status["progress"] = ""
             return None
+
+        cleanup_partial_files(yt_id)
 
         logger.error("Downloaded file not found for %s (returncode=0)", yt_id)
         current_status["task"] = ""
