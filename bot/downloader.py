@@ -1,6 +1,7 @@
 """yt-dlp wrapper for downloading YouTube videos."""
 
 import asyncio
+import subprocess
 import logging
 import os
 import re
@@ -137,6 +138,21 @@ def extract_channel_id(url: str) -> str | None:
 def get_format_string(quality: str) -> str:
     fmt = QUALITIES.get(quality, QUALITIES[DEFAULT_QUALITY])
     return fmt
+
+
+def has_video_stream(path: str) -> bool:
+    """Return True only if ffprobe sees a real video stream in the file."""
+    try:
+        ffprobe = shutil.which("ffprobe") or "ffprobe"
+        r = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=codec_type", "-of", "csv=p=0", path],
+            capture_output=True, text=True, timeout=30,
+        )
+        return r.returncode == 0 and "video" in (r.stdout or "").lower()
+    except Exception as e:
+        logger.warning("Video stream check failed for %s: %s", path, e)
+        return False
 
 
 async def get_video_info(url: str) -> dict | None:
@@ -496,6 +512,17 @@ async def _download_video_locked(url: str, quality: str, yt_id: str) -> str | No
                 if f.stat().st_size > 1024 and f.suffix.lower() in (".mp4", ".mkv", ".webm", ".flv"):
                     video_path = str(f)
                     break
+
+        if video_path and not has_video_stream(video_path):
+            logger.error("Downloaded file has no video stream (audio-only): %s", video_path)
+            try:
+                os.unlink(video_path)
+            except OSError:
+                pass
+            current_status["error"] = "downloaded audio-only file (no video stream)"
+            current_status["task"] = ""
+            current_status["progress"] = ""
+            return None
 
         if proc.returncode != 0:
             err = (await proc.stderr.read()).decode(errors="replace")

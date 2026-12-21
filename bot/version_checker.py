@@ -56,26 +56,40 @@ VERSION_CHECK_INTERVAL = 3600
 async def _gh_get(session: aiohttp.ClientSession, url: str) -> dict | list | None:
     """GET from GitHub API with proper headers. Returns None on error."""
     try:
-        headers = {
+        base_headers = {
             "Accept": "application/vnd.github+json",
             "User-Agent": "yt2tg-bot-version-checker",
         }
-        if _get_github_token():
-            headers["Authorization"] = f"token {_get_github_token()}"
+        token = _get_github_token()
+        headers = dict(base_headers)
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
-            if resp.status == 200:
-                return await resp.json()
-            elif resp.status == 403:
-                # Rate limit — log and skip this cycle
-                remaining = resp.headers.get("X-RateLimit-Remaining", "?")
-                logger.warning("GitHub API rate limit (remaining=%s), skipping version check", remaining)
-                return None
-            elif resp.status == 404:
-                logger.warning("GitHub API 404 for %s (private repo without token?)", url)
-                return None
-            else:
-                logger.warning("GitHub API %s returned %d", url, resp.status)
-                return None
+            status = resp.status
+            resp_headers = resp.headers
+            body = await resp.read()
+        # Bad/expired token: retry once without auth so public repos still work.
+        if status == 401 and token:
+            logger.warning("GitHub API 401 for %s with token; retrying without token", url)
+            async with session.get(url, headers=base_headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                status = resp.status
+                resp_headers = resp.headers
+                body = await resp.read()
+        if status == 200:
+            import json
+            return json.loads(body.decode())
+        if status == 401:
+            logger.warning("GitHub API 401 for %s (token missing/invalid)", url)
+            return None
+        if status == 403:
+            remaining = resp_headers.get("X-RateLimit-Remaining", "?")
+            logger.warning("GitHub API rate limit/forbidden (remaining=%s) for %s", remaining, url)
+            return None
+        if status == 404:
+            logger.warning("GitHub API 404 for %s (private repo without token?)", url)
+            return None
+        logger.warning("GitHub API %s returned %d", url, status)
+        return None
     except Exception as e:
         logger.error("GitHub API request failed for %s: %s", url, e)
         return None
