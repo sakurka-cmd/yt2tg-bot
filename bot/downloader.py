@@ -11,7 +11,7 @@ from pathlib import Path
 
 from bot.config import (
     QUALITIES, DEFAULT_QUALITY, MAX_FILE_SIZE, TMP_DIR, YTDLP_COOKIES,
-    DOWNLOAD_TIMEOUT, LONG_VIDEO_COOKIES_THRESHOLD_SEC, HTTP_CHUNK_SIZE,
+    DOWNLOAD_TIMEOUT, HTTP_CHUNK_SIZE,
 )
 from bot import dl_queue
 
@@ -239,9 +239,21 @@ def classify_ytdlp_error(err_clean: str, yt_id: str) -> str | None:
     return None
 
 
-async def get_video_info(url: str, use_cookies: bool = False) -> dict | None:
+async def _kill_and_reap(proc) -> None:
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=10)
+    except Exception:
+        pass
+
+
+async def get_video_info(url: str) -> dict | None:
     cmd = [YTDLP_BIN, "--dump-json", "--no-download", "--no-playlist", "--no-warnings",
-           *_YTDLP_BASE_ARGS, *(get_cookie_args() if use_cookies else []), url]
+           *_YTDLP_BASE_ARGS, url]
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             *_YTDLP_NICE, *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -281,10 +293,14 @@ async def get_video_info(url: str, use_cookies: bool = False) -> dict | None:
             "was_live": bool(info.get("was_live")),
         }
     except asyncio.TimeoutError:
-        logger.error("yt-dlp info timeout for %s", url)
+        logger.error("yt-dlp info timeout for %s — killing process", url)
+        if proc is not None:
+            await _kill_and_reap(proc)
         return None
     except Exception as e:
         logger.error("yt-dlp info error: %s", e)
+        if proc is not None and proc.returncode is None:
+            await _kill_and_reap(proc)
         return None
 
 
@@ -330,6 +346,7 @@ async def get_channel_info(url: str) -> dict | None:
         *_YTDLP_BASE_ARGS,
         url,
     ]
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             *_YTDLP_NICE, *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -354,8 +371,12 @@ async def get_channel_info(url: str) -> dict | None:
                           stderr.decode(errors="replace")[:300])
     except asyncio.TimeoutError:
         logger.warning("yt-dlp channel info timeout, falling back to RSS")
+        if proc is not None:
+            await _kill_and_reap(proc)
     except Exception as e:
         logger.warning("yt-dlp channel info error, falling back to RSS: %s", e)
+        if proc is not None and proc.returncode is None:
+            await _kill_and_reap(proc)
 
     # Fallback to RSS (used when yt-dlp can't resolve the channel)
     return await _get_channel_info_rss(url)
@@ -436,7 +457,8 @@ async def download_video(url: str, quality: str = DEFAULT_QUALITY,
         dl_queue.discard(yt_id0)
 
 
-async def _download_video_locked(url: str, quality: str, yt_id: str) -> str | None:
+async def _download_video_locked(url: str, quality: str, yt_id: str,
+                                 force_cookies: bool = False) -> str | None:
     """Actual yt-dlp run. Called ONLY with dl_queue.DL_LOCK held — exactly one
     instance of this coroutine exists at any moment (pre-flight cleanup of
     stale .part files is safe under this invariant)."""
@@ -447,11 +469,8 @@ async def _download_video_locked(url: str, quality: str, yt_id: str) -> str | No
     # hours (a live premiere on 2026-09-12 hung the queue ~24h). Skip and let
     # the scheduler retry later — a premiere becomes a normal VOD afterwards.
     cookie_args = get_cookie_args()
+    use_cookies = bool(cookie_args) and force_cookies
     _info = await get_video_info(url)
-    info_needed_cookies = False
-    if not _info and cookie_args:
-        _info = await get_video_info(url, use_cookies=True)
-        info_needed_cookies = bool(_info)
     if _info:
         _ls = (_info.get("live_status") or "").lower()
         if _info.get("is_live") or _ls in ("is_live", "is_upcoming", "post_live"):
@@ -459,12 +478,8 @@ async def _download_video_locked(url: str, quality: str, yt_id: str) -> str | No
             current_status.update({"task": "", "progress": "",
                                    "error": f"live skipped ({_ls or 'is_live'})"})
             return None
-    _duration = float((_info or {}).get("duration") or 0)
-    use_cookies = bool(cookie_args) and (
-        _duration <= 0 or _duration >= LONG_VIDEO_COOKIES_THRESHOLD_SEC or info_needed_cookies)
-    logger.info("Cookies for %s: %s (duration=%ss, threshold=%ss)",
-                yt_id, "on" if use_cookies else "off", int(_duration),
-                LONG_VIDEO_COOKIES_THRESHOLD_SEC)
+    logger.info("Cookies for %s: %s (fallback_attempt=%s, cookies_available=%s)",
+                yt_id, "on" if use_cookies else "off", force_cookies, bool(cookie_args))
 
     os.makedirs(TMP_DIR, exist_ok=True)
 
@@ -659,6 +674,14 @@ async def _download_video_locked(url: str, quality: str, yt_id: str) -> str | No
                 cleanup_partial_files(yt_id)
             else:
                 logger.info("Keeping partial files for %s to resume on next attempt", yt_id)
+            # Cookies are a fallback only: retry with them when the default
+            # no-cookie attempt was blocked (403 / anti-bot / age gate).
+            if (not use_cookies and cookie_args and (
+                    outcome in ("AUTH_REQUIRED", "AGE_RESTRICTED") or
+                    "403" in err_clean or "forbidden" in err_clean.lower())):
+                logger.info("Retrying %s with cookies (fallback after %s)",
+                            yt_id, outcome or "HTTP 403")
+                return await _download_video_locked(url, quality, yt_id, force_cookies=True)
             return outcome
 
         if video_path:
