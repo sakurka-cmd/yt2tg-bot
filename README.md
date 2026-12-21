@@ -124,6 +124,9 @@ Filter skip: <title> (<yt_id>) — white='...' black='...'
 - Python 3.12+
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) и `curl_cffi` — ставятся из `requirements.txt`
 - [ffmpeg](https://ffmpeg.org/) + `ffprobe` — системный пакет (`apt install ffmpeg`)
+- [Deno](https://deno.com/) (JS runtime) — нужен yt-dlp для решения YouTube JS-challenges
+  (в `/etc/yt-dlp/config`: `--js-runtimes deno:/usr/local/bin/deno`); без него часть
+  форматов/видео может не извлекаться. Cookies при этом не обязательны.
 
 ### Установка
 
@@ -272,6 +275,12 @@ Cookies передаются во ВСЕ вызовы yt-dlp (инфо, скач
 так что разовые /dl и подписки ведут себя одинаково. Файл в `.gitignore`
 не попадает — не храните его в git. Если YouTube начнёт блокировать
 аккаунт-донор — просто удалите переменную и перезапустите бота.
+Если файл по пути `YTDLP_COOKIES` отсутствует или пуст, бот автоматически
+работает без cookies (предупреждение в лог).
+
+**По умолчанию бот работает без cookies**: `QUALITIES` выбирает mp4/avc1+mp4a
+(форматы AV1/VP9 чаще отдают HTTP 403), а Deno решает JS-challenge. Cookies —
+опция для возрастных видео и дополнительной устойчивости.
 
 ## Безопасность
 

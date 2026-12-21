@@ -55,10 +55,14 @@ _YTDLP_NICE = ["nice", "-n", "19"]
 # requests behave exactly like scheduler downloads.
 _YTDLP_COMMON_ARGS: list[str] = ["--impersonate", "chrome"]
 if YTDLP_COOKIES:
-    # Netscape-format cookies.txt from a logged-in YouTube account — the only
-    # reliable way to download age-restricted videos ("Sign in to confirm
-    # your age"). No player client bypasses the age gate.
-    _YTDLP_COMMON_ARGS += ["--cookies", YTDLP_COOKIES]
+    # Netscape-format cookies.txt from a logged-in YouTube account is optional —
+    # needed only for age-restricted videos ("Sign in to confirm your age")
+    # and as an extra anti-bot aid. Default operation works without cookies.
+    if os.path.isfile(YTDLP_COOKIES) and os.path.getsize(YTDLP_COOKIES) > 0:
+        _YTDLP_COMMON_ARGS += ["--cookies", YTDLP_COOKIES]
+    else:
+        logger.warning("YTDLP_COOKIES=%s missing or empty — running without cookies",
+                       YTDLP_COOKIES)
 
 # Thread-safe status for /status command
 class DownloadStatus:
