@@ -44,10 +44,10 @@ YTDLP_COOKIES: str = os.environ.get("YTDLP_COOKIES", "")
 DEFAULT_QUALITY = "720"
 
 QUALITIES = {
-    "480": "bestvideo[height<=480]+bestaudio/best[height<=480][vcodec!=none]",
-    "720": "bestvideo[height<=720]+bestaudio/best[height<=720][vcodec!=none]",
-    "1080": "bestvideo[height<=1080]+bestaudio/best[height<=1080][vcodec!=none]",
-    "4k": "bestvideo[height<=2160]+bestaudio/best[height<=2160][vcodec!=none]",
+    "480": "bestvideo[height<=480][ext=mp4][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=480][vcodec!=none]+bestaudio/best[height<=480][vcodec!=none]",
+    "720": "bestvideo[height<=720][ext=mp4][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=720][vcodec!=none]+bestaudio/best[height<=720][vcodec!=none]",
+    "1080": "bestvideo[height<=1080][ext=mp4][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=1080][vcodec!=none]+bestaudio/best[height<=1080][vcodec!=none]",
+    "4k": "bestvideo[height<=2160][ext=mp4][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=2160][vcodec!=none]+bestaudio/best[height<=2160][vcodec!=none]",
 }
 
 QUALITY_LABELS = {"480": "480p", "720": "720p", "1080": "1080p", "4k": "4K"}
