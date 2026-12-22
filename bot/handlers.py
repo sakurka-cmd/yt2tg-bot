@@ -181,8 +181,26 @@ def register_handlers(bot: AsyncTeleBot):
         s = current_status
         lines = []
 
-        # Active task
-        if s["task"]:
+        # Live queue view: downloads are serialized, and current_status is a
+        # single global object that a queued job can briefly overwrite before
+        # it acquires DL_LOCK. Prefer the queue's active job; fall back to
+        # current_status for non-download tasks (e.g. upload).
+        q = {"active": None, "waiting": []}
+        try:
+            q = dl_queue.snapshot()
+        except Exception:
+            pass
+        active = q.get("active")
+        if active:
+            src = active.get("source") or "?"
+            lines.append(f"📋 Активная задача: download ({src})")
+            lines.append(f"  {active.get('title') or active.get('yt_id', '?')}")
+            if s["url"] == active.get("url"):
+                if s["progress"]:
+                    lines.append(f"  {s['progress']}")
+                if s["error"]:
+                    lines.append(f"  ⚠️ {s['error']}")
+        elif s["task"]:
             lines.append(f"📋 Активная задача: {s['task']}")
             if s["title"]:
                 lines.append(f"  {s['title']}")
@@ -195,7 +213,6 @@ def register_handlers(bot: AsyncTeleBot):
 
         # Download queue (FIFO waiting jobs)
         try:
-            q = dl_queue.snapshot()
             if q["waiting"]:
                 lines.append(f"\n⏳ Очередь скачивания ({len(q['waiting'])}):")
                 for i, j in enumerate(q["waiting"], 1):
@@ -1448,8 +1465,6 @@ def register_handlers(bot: AsyncTeleBot):
             # Re-fetch title from info (more accurate than what user passed in /dl url)
             if info and info.get("title"):
                 title = info["title"]
-            current_status.update({"task": "download", "url": url, "title": title,
-                                   "progress": "0%", "error": ""})
 
             # Check if user is already subscribed to this channel (by UCxxxxx).
             # If yes, reuse the existing playlist instead of creating a new one.
@@ -1543,9 +1558,17 @@ def register_handlers(bot: AsyncTeleBot):
             except Exception:
                 pass
         finally:
-            current_status.update({
-                "task": "", "progress": "", "error": "", "url": "", "title": ""
-            })
+            # Only clear the shared status if this job was the active one —
+            # a queued job or a concurrent download may own current_status now.
+            active = None
+            try:
+                active = dl_queue.snapshot().get("active")
+            except Exception:
+                pass
+            if not active or active.get("url") == url:
+                current_status.update({
+                    "task": "", "progress": "", "error": "", "url": "", "title": ""
+                })
     # ── Admin retry callbacks from scheduler failure reports ──
     @bot.callback_query_handler(func=lambda c: c.data.startswith("retryq:"))
     async def cb_retry_quality_menu(call: CallbackQuery):

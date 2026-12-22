@@ -430,10 +430,11 @@ async def download_video(url: str, quality: str = DEFAULT_QUALITY,
     """
     yt_id0 = extract_video_id(url) or "unknown"
     m = meta or {}
+    job_title = m.get("title") or yt_id0
     try:
         pos = dl_queue.enqueue(
             yt_id0, url=url,
-            title=m.get("title") or yt_id0,
+            title=job_title,
             user_id=m.get("user_id") or 0,
             source=m.get("source") or "unknown",
         )
@@ -450,7 +451,7 @@ async def download_video(url: str, quality: str = DEFAULT_QUALITY,
                 logger.info("Download %s was removed from the queue (/cancel) — aborting", yt_id0)
                 return "CANCELLED"
             try:
-                return await _download_video_locked(url, quality, yt_id0)
+                return await _download_video_locked(url, quality, yt_id0, title=job_title)
             finally:
                 dl_queue.release(yt_id0)
     finally:
@@ -458,7 +459,8 @@ async def download_video(url: str, quality: str = DEFAULT_QUALITY,
 
 
 async def _download_video_locked(url: str, quality: str, yt_id: str,
-                                 force_cookies: bool = False) -> str | None:
+                                 force_cookies: bool = False,
+                                 title: str | None = None) -> str | None:
     """Actual yt-dlp run. Called ONLY with dl_queue.DL_LOCK held — exactly one
     instance of this coroutine exists at any moment (pre-flight cleanup of
     stale .part files is safe under this invariant)."""
@@ -579,7 +581,8 @@ async def _download_video_locked(url: str, quality: str, yt_id: str,
         cmd.extend(["--max-filesize", MAX_FILE_SIZE])
     cmd.append(url)
 
-    current_status.update({"task": "download", "url": url, "title": yt_id, "progress": "0%", "error": ""})
+    display_title = title or yt_id
+    current_status.update({"task": "download", "url": url, "title": display_title, "progress": "0%", "error": ""})
     logger.info("Downloading: %s (quality: %s, cookies=%s, chunk=%s)",
                 url, quality, "on" if use_cookies else "off", HTTP_CHUNK_SIZE or "off")
 
@@ -681,7 +684,8 @@ async def _download_video_locked(url: str, quality: str, yt_id: str,
                     "403" in err_clean or "forbidden" in err_clean.lower())):
                 logger.info("Retrying %s with cookies (fallback after %s)",
                             yt_id, outcome or "HTTP 403")
-                return await _download_video_locked(url, quality, yt_id, force_cookies=True)
+                return await _download_video_locked(url, quality, yt_id,
+                                                    force_cookies=True, title=display_title)
             return outcome
 
         if video_path:
